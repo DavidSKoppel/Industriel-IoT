@@ -12,7 +12,6 @@ Thingy → Sparkplug B/Protobuf over MQTT/TLS → Mosquitto → C++ subscriber �
 | Branch eller mappe | Bruges til |
 | --- | --- |
 | [mqtt-publisher-thingy](https://github.com/DavidSKoppel/Industriel-IoT/tree/mqtt-publisher-thingy) | Den aktuelle Thingy-firmware med batching og PSM |
-| [feature/issue-20-sparkplug-publisher](https://github.com/DavidSKoppel/Industriel-IoT/tree/feature/issue-20-sparkplug-publisher) | Samme firmware, bevaret som arbejdsbranch |
 | [mqtt-sparkplug-subscriber](https://github.com/DavidSKoppel/Industriel-IoT/tree/mqtt-sparkplug-subscriber) | Den aktuelle subscriber til Thingy og QuestDB |
 | [mqtt-subscriber-broker](https://github.com/DavidSKoppel/Industriel-IoT/tree/mqtt-subscriber-broker) | Den tidligere JSON-subscriber; bruges ikke til Thingys Sparkplug-data |
 | [deploy/mosquitto](deploy/mosquitto) | Docker-opsætningen til MQTT på Webdock |

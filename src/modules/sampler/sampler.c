@@ -5,6 +5,7 @@
  */
 
 #include <stdint.h>
+#include <errno.h>
 
 #include <zephyr/drivers/sensor.h>
 #include <zephyr/kernel.h>
@@ -13,6 +14,7 @@
 #include <date_time.h>
 
 #include "message_channel.h"
+#include "device_log.h"
 
 /* Register log module */
 LOG_MODULE_REGISTER(sampler, CONFIG_MQTT_SAMPLE_SAMPLER_LOG_LEVEL);
@@ -29,12 +31,12 @@ static void sample(void)
 	struct sensor_value humidity;
 	struct sensor_value pressure;
 	struct sensor_value gas_resistance;
-	uint32_t uptime_ms;
 	int64_t timestamp_ms;
 	int err;
 
 	if (!device_is_ready(bme680)) {
 		LOG_ERR("BME680 sensor is not ready");
+		device_log_record(DEVICE_LOG_SENSOR_ERROR, -ENODEV);
 		return;
 	}
 
@@ -54,6 +56,7 @@ static void sample(void)
 	}
 	if (err != 0) {
 		LOG_ERR("Failed to read BME680 data: %d", err);
+		device_log_record(DEVICE_LOG_SENSOR_ERROR, err);
 		return;
 	}
 	err = date_time_now(&timestamp_ms);

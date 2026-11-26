@@ -39,6 +39,16 @@ Den korte build-sti undgår problemer med lange Windows-stier.
 - Lyset er slukket i modemets dvale og mellem batches efter den korte visning.
 - Et tryk på topknappen viser den seneste farve i cirka ét sekund.
 
+## Driftslog i QuestDB
+
+Ved opstart og efter en batch gemmer Thingy en kort loghændelse. Sensorfejl,
+MQTT-fejl og tabte målinger logges også. Hændelserne ligger i RAM og sendes på
+`thingy91x-01/logs` via den samme MQTT-forbindelse som målingerne. Hvis brokeren
+ikke kvitterer, bliver hændelserne i bufferen til næste sending. Bufferen kan
+holde 16 hændelser og tømmes ved genstart.
+
+Subscriberen på Webdock gemmer loggen i `thingy91x_logs`.
+
 ## Vigtige filer
 
 | Fil | Indhold |

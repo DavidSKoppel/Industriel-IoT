@@ -17,6 +17,7 @@
 #include <date_time.h>
 
 #include "client_id.h"
+#include "device_log.h"
 #include "message_channel.h"
 #include "sparkplug_codec.h"
 #include "thingy_status.h"
@@ -60,6 +61,10 @@ static char client_id[CONFIG_MQTT_SAMPLE_TRANSPORT_CLIENT_ID_BUFFER_SIZE];
 static uint8_t birth_topic[SPARKPLUG_TOPIC_BUFFER_SIZE];
 static uint8_t data_topic[SPARKPLUG_TOPIC_BUFFER_SIZE];
 static uint8_t death_topic[SPARKPLUG_TOPIC_BUFFER_SIZE];
+static uint8_t log_topic[SPARKPLUG_TOPIC_BUFFER_SIZE];
+static size_t log_topic_size;
+static atomic_t log_ack_id;
+static K_SEM_DEFINE(log_puback, 0, 1);
 static size_t birth_topic_size;
 static size_t data_topic_size;
 static size_t death_topic_size;
@@ -215,7 +220,51 @@ static int sparkplug_topics_init(void)
 	}
 	death_topic_size = len;
 
+	len = snprintk(log_topic, sizeof(log_topic), "%s/logs", client_id);
+	if (len < 0 || len >= sizeof(log_topic)) {
+		return -EMSGSIZE;
+	}
+	log_topic_size = len;
 	return 0;
+}
+
+static void on_log_puback(uint16_t message_id, int result)
+{
+	if (result == 0 && atomic_get(&log_ack_id) == message_id) {
+		k_sem_give(&log_puback);
+	}
+}
+
+static void publish_device_logs(void)
+{
+	/* The MQTT helper has a 512-byte TX buffer, including topic and headers. */
+	static char payload[384];
+	size_t size = device_log_encode(payload, sizeof(payload));
+
+	if (size == 0) {
+		return;
+	}
+	struct mqtt_publish_param param = {
+		.message.payload.data = (uint8_t *)payload,
+		.message.payload.len = size,
+		.message.topic.qos = MQTT_QOS_1_AT_LEAST_ONCE,
+		.message_id = mqtt_helper_msg_id_get(),
+		.message.topic.topic.utf8 = log_topic,
+		.message.topic.topic.size = log_topic_size,
+	};
+
+	k_sem_reset(&log_puback);
+	atomic_set(&log_ack_id, param.message_id);
+	int err = mqtt_helper_publish(&param);
+
+	if (err == 0) {
+		err = k_sem_take(&log_puback, K_SECONDS(2));
+	}
+	atomic_clear(&log_ack_id);
+	device_log_complete(err == 0);
+	if (err != 0) {
+		LOG_WRN("Device logs kept for next batch: %d", err);
+	}
 }
 
 static int mqtt_publish_binary(const uint8_t *topic, size_t topic_size,
@@ -326,6 +375,7 @@ static void sample_buf_push(const struct payload *sample)
 		sample_head = (sample_head + 1U) % ARRAY_SIZE(sample_buf);
 		sample_count--;
 		LOG_WRN("Sample buffer full, dropping the oldest sample");
+		device_log_record(DEVICE_LOG_SAMPLE_DROPPED, 1);
 	}
 
 	sample_buf[(sample_head + sample_count) % ARRAY_SIZE(sample_buf)] = *sample;
@@ -362,6 +412,7 @@ static int dump_samples(void)
 		if (err != 0) {
 			LOG_ERR("Dump interrupted after %u samples, %u still buffered", sent,
 				(unsigned int)sample_count);
+			device_log_record(DEVICE_LOG_MQTT_ERROR, err);
 			return err;
 		}
 		sample_buf_pop();
@@ -369,6 +420,7 @@ static int dump_samples(void)
 	}
 
 	LOG_INF("Dump complete, %u samples published", sent);
+	device_log_record(DEVICE_LOG_BATCH_SENT, sent);
 	return 0;
 }
 
@@ -392,6 +444,7 @@ static void dump_and_disconnect(struct s_object *user_object)
 
 	startup_dump_complete = true;
 	dump_requested = false;
+	publish_device_logs();
 
 	/* A clean MQTT disconnect does not make the broker send the Last Will, so tell the host
 	 * explicitly that the node is going offline. node_born is deliberately left set here:
@@ -448,6 +501,7 @@ static int maybe_publish_birth(struct s_object *user_object)
 	} else {
 		thingy_status_set(THINGY_CONNECTING);
 		thingy_status_error();
+		device_log_record(DEVICE_LOG_MQTT_ERROR, err);
 		delay_next_connect = true;
 		(void)mqtt_helper_disconnect();
 	}
@@ -467,6 +521,7 @@ static void on_mqtt_connack(enum mqtt_conn_return_code return_code, bool session
 
 	if (return_code != MQTT_CONNECTION_ACCEPTED) {
 		LOG_ERR("MQTT broker rejected connection, return code: %d", return_code);
+		device_log_record(DEVICE_LOG_MQTT_ERROR, return_code);
 		thingy_status_error();
 		k_work_reschedule_for_queue(&transport_queue, &connect_work,
 					    K_SECONDS(CONFIG_MQTT_SAMPLE_TRANSPORT_RECONNECTION_TIMEOUT_SECONDS));
@@ -743,6 +798,7 @@ static void connect_work_fn(struct k_work *work)
 	err = mqtt_helper_connect(&conn_params);
 	if (err) {
 		LOG_ERR("Failed connecting to MQTT, error code: %d", err);
+		device_log_record(DEVICE_LOG_MQTT_ERROR, err);
 		thingy_status_error();
 		k_work_reschedule_for_queue(&transport_queue, &connect_work,
 					    K_SECONDS(CONFIG_MQTT_SAMPLE_TRANSPORT_RECONNECTION_TIMEOUT_SECONDS));
@@ -893,9 +949,12 @@ static void transport_task(void)
 			.on_connack = on_mqtt_connack,
 			.on_disconnect = on_mqtt_disconnect,
 			.on_publish = on_mqtt_publish,
+			.on_puback = on_log_puback,
 			.on_suback = on_mqtt_suback,
 		},
 	};
+
+	device_log_record(DEVICE_LOG_BOOT, 0);
 
 	/* Initialize and start application workqueue.
 	 * This workqueue can be used to offload tasks and/or as a timer when wanting to

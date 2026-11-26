@@ -48,6 +48,55 @@ SELECT to_str(to_timezone(ts, 'Europe/Copenhagen'), 'dd/MM/yyyy HH:mm:ss') AS mo
 FROM thingy91x_data ORDER BY ts DESC LIMIT 30;
 ```
 
+## Driftslog i QuestDB
+
+Se de seneste hændelser fra Thingy i QuestDB:
+
+```sql
+SELECT ts, event_at, level, event, value, message
+FROM thingy91x_logs ORDER BY ts DESC LIMIT 30;
+```
+
+`ts` er modtagelsestiden, og `event_at` er tidspunktet på Thingy.
+For `batch_sent` er `value` antallet af målinger sendt til MQTT. En fejl viser
+sin numeriske kode. Loggen gemmes i en separat tabel med syv dages opbevaring.
+
+Se seneste observerede MQTT-status:
+
+```sql
+SELECT ts, device_id, event AS status, value AS bd_seq
+FROM thingy91x_logs
+WHERE device_id = 'thingy91x-01' AND event IN ('connected', 'disconnected')
+ORDER BY ts DESC LIMIT 1;
+```
+
+NBIRTH giver `connected`, og en NDEATH med samme sessionsnummer giver
+`disconnected`. Ved normal afsendelse kommer NDEATH lige før dvale. Ved et
+pludseligt udfald kan brokerens MQTT Last Will give NDEATH, når brokeren opdager
+afbrydelsen. Status viser MQTT-forbindelsen, og afbrydelsens årsag fremgår kun,
+hvis Thingy har kunnet logge den særskilt. Slukning mellem batches giver ingen ny
+statusbesked, fordi Thingy allerede har lukket forbindelsen.
+
+## ESP32 og Modbus (issue #34)
+
+Gatewayen læser DHT11 via Modbus. Med `esp32-01` som Sparkplug-gateway
+forventer subscriberen disse Protobuf-beskeder:
+
+| Sensor | Topic | QuestDB |
+| --- | --- | --- |
+| Gas på `esp32-01` | `spBv1.0/Group7/NDATA/esp32-01` | `esp32_g_data` |
+| DHT11 på `esp32-02` | `spBv1.0/Group7/DDATA/esp32-01/esp32-02` | `esp32_t_data` |
+
+Gatewayen skal sende `NBIRTH` og `DBIRTH` før de respektive data-topics.
+Begge ID'er understøttes også som selvstændige noder med `NBIRTH` og `NDATA`.
+DHT11 bruger `temperature_c` og `humidity_pct`. Gasmålinger kan være
+`sensor_mv`, `rs_kohm`, `co2_ppm_est` eller rå `air_quality` i hvert sit felt.
+`date_time` bruger metrikkens måletid, eller beskedens tidsstempel hvis metrikkens
+tid mangler. `ts` registrerer modtagelsen i QuestDB.
+
+[Gateway-firmwaren](https://github.com/Shaboozled/Hyggelig-IoT-Modbus) sender begge
+datakilder i Sparkplug B over MQTT/TLS til den fælles subscriber.
+
 ## Automatisk opstart på Webdock
 
 Programmet ligger i `/home/EF/thingy91x-sparkplug/build`.

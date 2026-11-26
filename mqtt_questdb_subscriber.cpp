@@ -5,6 +5,7 @@
 #include <pqxx/pqxx>
 
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -36,6 +37,13 @@ const std::string EDGE_TOPIC_FILTER =
 const std::string NODE_COMMAND_TOPIC =
     "spBv1.0/" + GROUP_ID + "/NCMD/" + EDGE_NODE_ID;
 const std::string STATE_TOPIC = "spBv1.0/STATE/" + CLIENT_ID;
+const std::string DEVICE_LOG_TOPIC = EDGE_NODE_ID + "/logs";
+const std::string SPARKPLUG_PREFIX = "spBv1.0/" + GROUP_ID + "/";
+const std::string THINGY_BIRTH_TOPIC = SPARKPLUG_PREFIX + "NBIRTH/" + EDGE_NODE_ID;
+const std::string THINGY_DATA_TOPIC = SPARKPLUG_PREFIX + "NDATA/" + EDGE_NODE_ID;
+const std::string THINGY_DEATH_TOPIC = SPARKPLUG_PREFIX + "NDEATH/" + EDGE_NODE_ID;
+constexpr std::string_view ESP32_GAS = "esp32-01";
+constexpr std::string_view ESP32_DHT = "esp32-02";
 constexpr int NODE_COMMAND_QOS = 0;
 
 class ProtoReader {
@@ -339,11 +347,13 @@ std::optional<std::uint64_t> birth_death_sequence(const SparkplugPayload& payloa
 struct BirthDeathSession {
     std::optional<std::uint64_t> bd_seq;
 
-    void begin(const SparkplugPayload& birth)
+    bool begin(const SparkplugPayload& birth)
     {
         const auto next = birth_death_sequence(birth);
         if (!next) throw std::runtime_error("NBIRTH has no valid bdSeq");
+        const bool changed = bd_seq != next;
         bd_seq = next;
+        return changed;
     }
 
     bool end(const SparkplugPayload& death)
@@ -382,16 +392,300 @@ static void ensure_questdb_table()
         "temperature DOUBLE, humidity DOUBLE, airpressure DOUBLE, gas DOUBLE"
         ") TIMESTAMP(ts) PARTITION BY DAY;"
     );
+    txn.exec(
+        "CREATE TABLE IF NOT EXISTS thingy91x_logs ("
+        "ts TIMESTAMP, event_at TIMESTAMP, device_id SYMBOL, level SYMBOL, "
+        "event SYMBOL, uptime_ms LONG, value INT, message VARCHAR"
+        ") TIMESTAMP(ts) PARTITION BY DAY TTL 7 DAYS;"
+    );
+    txn.exec(
+        "CREATE TABLE IF NOT EXISTS esp32_t_data ("
+        "ts TIMESTAMP, device_id STRING, date_time DATE, temperature DOUBLE, humidity DOUBLE"
+        ") TIMESTAMP(ts) PARTITION BY DAY;"
+    );
+    txn.exec(
+        "CREATE TABLE IF NOT EXISTS esp32_g_data ("
+        "ts TIMESTAMP, device_id STRING, date_time DATE, air_quality DOUBLE"
+        ") TIMESTAMP(ts) PARTITION BY DAY;"
+    );
+    txn.exec("ALTER TABLE esp32_g_data ADD COLUMN IF NOT EXISTS sensor_mv DOUBLE;");
+    txn.exec("ALTER TABLE esp32_g_data ADD COLUMN IF NOT EXISTS rs_kohm DOUBLE;");
+    txn.exec("ALTER TABLE esp32_g_data ADD COLUMN IF NOT EXISTS co2_ppm_est DOUBLE;");
+    txn.commit();
+}
+
+using MetricAliases = std::unordered_map<std::uint64_t, std::string>;
+
+struct Esp32Topic {
+    std::string_view kind;
+    std::string_view node;
+    std::string_view device;
+};
+
+bool esp32_id(std::string_view id)
+{
+    return id == ESP32_GAS || id == ESP32_DHT;
+}
+
+std::optional<Esp32Topic> esp32_topic(std::string_view topic)
+{
+    if (topic.substr(0, SPARKPLUG_PREFIX.size()) != SPARKPLUG_PREFIX)
+        return std::nullopt;
+    topic.remove_prefix(SPARKPLUG_PREFIX.size());
+    const auto separator = topic.find('/');
+    if (separator == std::string_view::npos) return std::nullopt;
+    const auto kind = topic.substr(0, separator);
+    topic.remove_prefix(separator + 1);
+    const auto device_separator = topic.find('/');
+    const auto node = topic.substr(0, device_separator);
+    if (!esp32_id(node)) return std::nullopt;
+    if (device_separator == std::string_view::npos) {
+        if (kind == "NBIRTH" || kind == "NDATA" || kind == "NDEATH")
+            return Esp32Topic{kind, node, {}};
+    } else {
+        const auto device = topic.substr(device_separator + 1);
+        if (esp32_id(device) && device != node &&
+            (kind == "DBIRTH" || kind == "DDATA" || kind == "DDEATH"))
+            return Esp32Topic{kind, node, device};
+    }
+    return std::nullopt;
+}
+
+struct Esp32Reading {
+    std::string device;
+    std::uint64_t measured_ms = 0;
+    std::optional<double> temperature;
+    std::optional<double> humidity;
+    std::optional<double> air_quality;
+    std::optional<double> sensor_mv;
+    std::optional<double> rs_kohm;
+    std::optional<double> co2_ppm_est;
+};
+
+Esp32Reading decode_esp32_reading(std::string_view device, const SparkplugPayload& payload,
+                                  const MetricAliases& aliases)
+{
+    Esp32Reading reading;
+    reading.device = std::string(device);
+    std::optional<std::uint64_t> measured;
+    for (const auto& metric : payload.metrics) {
+        if (metric.is_null || !metric.value) continue;
+        std::string_view name = metric.name;
+        if (name.empty() && metric.alias) {
+            const auto it = aliases.find(*metric.alias);
+            if (it == aliases.end()) throw std::runtime_error("Unknown ESP32 metric alias");
+            name = it->second;
+        }
+        std::optional<double>* field = nullptr;
+        if (device == ESP32_DHT) {
+            if (name == "temperature" || name == "temperature_c") field = &reading.temperature;
+            if (name == "humidity" || name == "humidity_pct") field = &reading.humidity;
+        } else {
+            if (name == "air_quality") field = &reading.air_quality;
+            if (name == "sensor_mv") field = &reading.sensor_mv;
+            if (name == "rs_kohm") field = &reading.rs_kohm;
+            if (name == "co2_ppm_est") field = &reading.co2_ppm_est;
+        }
+        if (!field) continue;
+        if (!std::isfinite(*metric.value))
+            throw std::runtime_error("Non-finite ESP32 metric");
+        const auto time = metric.timestamp_ms ? metric.timestamp_ms : payload.timestamp_ms;
+        if (!time || *time == 0 || *time > 253402300799999ULL ||
+            (measured && *time != *measured))
+            throw std::runtime_error("ESP32 sensor metrics have missing or inconsistent timestamps");
+        measured = time;
+        *field = metric.value;
+    }
+    if (!measured) throw std::runtime_error("No supported ESP32 measurements");
+    reading.measured_ms = *measured;
+    return reading;
+}
+
+void store_esp32_reading(const Esp32Reading& reading)
+{
+    pqxx::connection conn(db_connection());
+    pqxx::work txn(conn);
+    const auto timestamp = format_questdb_timestamp(reading.measured_ms);
+    if (reading.device == ESP32_DHT) {
+        txn.exec_params(
+            "INSERT INTO esp32_t_data (ts, device_id, date_time, temperature, humidity) "
+            "VALUES (now(), $1, cast(to_timestamp($2, 'yyyy-MM-ddTHH:mm:ss.SSSZ') as date), $3, $4);",
+            reading.device, timestamp, reading.temperature, reading.humidity);
+    } else {
+        txn.exec_params(
+            "INSERT INTO esp32_g_data (ts, device_id, date_time, air_quality, sensor_mv, rs_kohm, co2_ppm_est) "
+            "VALUES (now(), $1, cast(to_timestamp($2, 'yyyy-MM-ddTHH:mm:ss.SSSZ') as date), $3, $4, $5, $6);",
+            reading.device, timestamp, reading.air_quality, reading.sensor_mv,
+            reading.rs_kohm, reading.co2_ppm_est);
+    }
+    txn.commit();
+    std::cout << "Stored Sparkplug ESP32 reading from " << reading.device << std::endl;
+}
+
+MetricAliases esp32_aliases(const SparkplugPayload& payload)
+{
+    MetricAliases result;
+    for (const auto& metric : payload.metrics) {
+        if (metric.alias && !metric.name.empty()) result[*metric.alias] = metric.name;
+    }
+    return result;
+}
+
+struct Esp32Session {
+    BirthDeathSession session;
+    MetricAliases node_aliases;
+    std::unordered_map<std::string, MetricAliases> devices;
+};
+
+class Esp32Sessions {
+    std::unordered_map<std::string, Esp32Session> sessions;
+
+public:
+    void clear() { sessions.clear(); }
+
+    bool needs_birth(const Esp32Topic& topic) const
+    {
+        if (topic.kind != "DDATA" && topic.kind != "NDATA") return false;
+        const auto node = sessions.find(std::string(topic.node));
+        return node == sessions.end() ||
+               (topic.kind == "DDATA" && node->second.devices.count(std::string(topic.device)) == 0);
+    }
+
+    std::optional<Esp32Reading> handle(const Esp32Topic& topic, const SparkplugPayload& payload)
+    {
+        const auto node = std::string(topic.node);
+        if (topic.kind == "NBIRTH") {
+            Esp32Session fresh;
+            fresh.session.begin(payload);
+            fresh.node_aliases = esp32_aliases(payload);
+            sessions.insert_or_assign(node, std::move(fresh));
+            return std::nullopt;
+        }
+        const auto it = sessions.find(node);
+        if (it == sessions.end()) return std::nullopt;
+        auto& active = it->second;
+        if (topic.kind == "NDEATH") {
+            if (active.session.end(payload)) sessions.erase(it);
+        } else if (topic.kind == "NDATA") {
+            return decode_esp32_reading(topic.node, payload, active.node_aliases);
+        } else if (topic.kind == "DBIRTH") {
+            active.devices.insert_or_assign(std::string(topic.device), esp32_aliases(payload));
+        } else if (topic.kind == "DDEATH") {
+            active.devices.erase(std::string(topic.device));
+        } else if (topic.kind == "DDATA") {
+            const auto device = active.devices.find(std::string(topic.device));
+            if (device != active.devices.end())
+                return decode_esp32_reading(topic.device, payload, device->second);
+        }
+        return std::nullopt;
+    }
+};
+
+struct DeviceEvent {
+    const char* level;
+    const char* name;
+    const char* message;
+};
+
+// IDs correspond to enum device_log_event in the Thingy firmware.
+constexpr DeviceEvent DEVICE_EVENTS[] = {
+    {"INFO", "boot", "Thingy started"},
+    {"ERR", "sensor_error", "BME680 sensor read failed"},
+    {"ERR", "mqtt_error", "MQTT connection or send failed"},
+    {"INFO", "batch_sent", "Measurements sent to MQTT"},
+    {"WARN", "sample_dropped", "Sensor buffer full"},
+    {"WARN", "log_overflow", "Log entries dropped from the device buffer"},
+};
+
+struct DeviceLog {
+    const DeviceEvent* event;
+    std::uint64_t event_at_ms;
+    std::int64_t uptime_ms;
+    std::int32_t value;
+};
+
+template<typename Integer>
+bool read_log_field(std::string_view& line, Integer& value, char delimiter)
+{
+    if (line.empty()) return false;
+    const auto end = line.find(delimiter);
+    if (end == std::string_view::npos) return false;
+    const auto result = std::from_chars(line.data(), line.data() + end, value);
+    if (result.ec != std::errc{} || result.ptr != line.data() + end) return false;
+    line.remove_prefix(end + 1);
+    return true;
+}
+
+std::vector<DeviceLog> decode_device_logs(std::string_view bytes)
+{
+    if (bytes.size() > 384 || bytes.substr(0, 3) != "v1\n")
+        throw std::runtime_error("Invalid device log header or size");
+    bytes.remove_prefix(3);
+    std::vector<DeviceLog> entries;
+    while (!bytes.empty()) {
+        unsigned int event_id;
+        DeviceLog entry{};
+        if (entries.size() >= 17 ||
+            !read_log_field(bytes, event_id, ',') ||
+            !read_log_field(bytes, entry.event_at_ms, ',') ||
+            !read_log_field(bytes, entry.uptime_ms, ',') ||
+            !read_log_field(bytes, entry.value, '\n') ||
+            event_id == 0 || event_id > std::size(DEVICE_EVENTS) ||
+            entry.uptime_ms < 0 || entry.event_at_ms > 253402300799999ULL) {
+            throw std::runtime_error("Invalid device log entry");
+        }
+        entry.event = &DEVICE_EVENTS[event_id - 1];
+        entries.push_back(entry);
+    }
+    if (entries.empty()) throw std::runtime_error("Empty device log payload");
+    return entries;
+}
+
+void store_device_logs(std::string_view bytes)
+{
+    const auto entries = decode_device_logs(bytes);
+    pqxx::connection conn(db_connection());
+    pqxx::work txn(conn);
+    for (const auto& entry : entries) {
+        const auto event_at = entry.event_at_ms ?
+            format_questdb_timestamp(entry.event_at_ms) : std::string{};
+        txn.exec_params(
+            "INSERT INTO thingy91x_logs "
+            "(ts, event_at, device_id, level, event, uptime_ms, value, message) "
+            "VALUES (now(), to_timestamp($1, 'yyyy-MM-ddTHH:mm:ss.SSSZ'), "
+            "$2, $3, $4, $5, $6, $7);",
+            event_at.empty() ? nullptr : event_at.c_str(), EDGE_NODE_ID, entry.event->level,
+            entry.event->name, entry.uptime_ms, entry.value, entry.event->message);
+    }
+    txn.commit();
+    std::cout << "Stored " << entries.size() << " Thingy log events in QuestDB" << std::endl;
+}
+
+void store_connection_status(bool online, std::uint64_t bd_seq)
+{
+    pqxx::connection conn(db_connection());
+    pqxx::work txn(conn);
+    // A Last Will can carry a timestamp prepared at connection time.
+    // For status transitions, use the time the subscriber saw the message.
+    txn.exec_params(
+        "INSERT INTO thingy91x_logs (ts, event_at, device_id, level, event, value, message) "
+        "VALUES (now(), now(), $1, 'INFO', $2, $3, $4);",
+        EDGE_NODE_ID, online ? "connected" : "disconnected", bd_seq,
+        online ? "Sparkplug session announced (NBIRTH)" : "Sparkplug session ended (NDEATH)");
     txn.commit();
 }
 
 class callback : public virtual mqtt::callback
 {
 private:
+    using StatusWriter = void (*)(bool, std::uint64_t);
     mqtt::async_client& client;
+    const StatusWriter write_status;
     std::mutex state_mutex;
     std::unordered_map<std::uint64_t, std::string> aliases;
     BirthDeathSession node_session;
+    Esp32Sessions esp32_sessions;
+    std::unordered_map<std::string, std::int64_t> esp32_last_rebirth;
     bool rebirth_requested = false;
 
     void request_rebirth()
@@ -420,9 +714,10 @@ private:
             throw std::runtime_error("Malformed Sparkplug NBIRTH Protobuf payload");
         }
 
+        std::optional<std::uint64_t> started_session;
         {
             std::lock_guard<std::mutex> lock(state_mutex);
-            node_session.begin(payload);
+            if (node_session.begin(payload)) started_session = node_session.bd_seq;
             aliases.clear();
             rebirth_requested = false;
             for (const auto& metric : payload.metrics) {
@@ -433,6 +728,7 @@ private:
             std::cout << "Received Sparkplug NBIRTH on " << topic << "; registered "
                       << aliases.size() << " metric aliases" << std::endl;
         }
+        if (started_session) write_status(true, *started_session);
         // NBIRTH defines current state and aliases. All buffered measurements,
         // including the newest one, arrive separately as historical NDATA.
     }
@@ -504,12 +800,15 @@ private:
     }
 
 public:
-    explicit callback(mqtt::async_client& cli) : client(cli) {}
+    explicit callback(mqtt::async_client& cli, StatusWriter writer = store_connection_status)
+        : client(cli), write_status(writer) {}
 
     void reset_session()
     {
         std::lock_guard<std::mutex> lock(state_mutex);
         node_session.bd_seq.reset();
+        esp32_sessions.clear();
+        esp32_last_rebirth.clear();
         aliases.clear();
         rebirth_requested = false;
     }
@@ -524,6 +823,8 @@ public:
     {
         std::lock_guard<std::mutex> lock(state_mutex);
         node_session.bd_seq.reset();
+        esp32_sessions.clear();
+        esp32_last_rebirth.clear();
         aliases.clear();
         rebirth_requested = false;
         std::cerr << "MQTT connection lost";
@@ -538,26 +839,59 @@ public:
             const std::string payload_bytes = msg->to_string();
             const std::string_view bytes(payload_bytes.data(), payload_bytes.size());
 
-            if (topic.find("/NBIRTH/") != std::string::npos) {
+            if (topic == DEVICE_LOG_TOPIC) {
+                if (!msg->is_retained()) store_device_logs(bytes);
+            } else if (const auto esp = esp32_topic(topic)) {
+                if (msg->is_retained()) return;
+                SparkplugPayload payload;
+                if (!parse_payload(bytes, payload))
+                    throw std::runtime_error("Malformed ESP32 Sparkplug payload");
+                std::optional<Esp32Reading> reading;
+                bool request_birth = false;
+                const std::string node(esp->node);
+                const auto now = current_time_ms();
+                {
+                    std::lock_guard<std::mutex> lock(state_mutex);
+                    if (esp32_sessions.needs_birth(*esp)) {
+                        auto& last = esp32_last_rebirth[node];
+                        if (now - last >= 30000) {
+                            last = now;
+                            request_birth = true;
+                        }
+                    } else {
+                        reading = esp32_sessions.handle(*esp, payload);
+                    }
+                }
+                if (request_birth)
+                    client.publish(SPARKPLUG_PREFIX + "NCMD/" + node,
+                                   rebirth_command(now), NODE_COMMAND_QOS, false);
+                if (reading) store_esp32_reading(*reading);
+            } else if (topic == THINGY_BIRTH_TOPIC) {
                 handle_birth(topic, bytes);
-            } else if (topic.find("/NDATA/") != std::string::npos) {
+            } else if (topic == THINGY_DATA_TOPIC) {
                 handle_data(topic, bytes);
-            } else if (topic.find("/NDEATH/") != std::string::npos) {
+            } else if (topic == THINGY_DEATH_TOPIC) {
                 SparkplugPayload death;
                 if (!parse_payload(bytes, death))
                     throw std::runtime_error("Malformed Sparkplug NDEATH Protobuf payload");
-                std::lock_guard<std::mutex> lock(state_mutex);
-                if (!node_session.end(death)) {
-                    std::cout << "Ignored NDEATH with missing or non-current bdSeq on "
-                              << topic << std::endl;
-                    return;
+                std::uint64_t closed_session;
+                {
+                    std::lock_guard<std::mutex> lock(state_mutex);
+                    const auto previous = node_session.bd_seq;
+                    if (!node_session.end(death)) {
+                        std::cout << "Ignored NDEATH with missing or non-current bdSeq on "
+                                  << topic << std::endl;
+                        return;
+                    }
+                    closed_session = *previous;
+                    aliases.clear();
+                    rebirth_requested = false;
                 }
-                aliases.clear();
-                rebirth_requested = false;
+                write_status(false, closed_session);
                 std::cout << "Received Sparkplug NDEATH on " << topic << std::endl;
             }
         } catch (const std::exception& e) {
-            std::cerr << "Error processing Sparkplug message: " << e.what() << std::endl;
+            std::cerr << "Error processing Thingy MQTT message: " << e.what() << std::endl;
         }
     }
 
@@ -605,6 +939,9 @@ int main(int argc, char* argv[])
                 std::cout << "Connecting to " << SERVER_ADDRESS << "..." << std::endl;
                 client.connect(conn_opts)->wait();
                 client.subscribe(EDGE_TOPIC_FILTER, 1)->wait();
+                client.subscribe(SPARKPLUG_PREFIX + "+/" + std::string(ESP32_GAS) + "/#", 1)->wait();
+                client.subscribe(SPARKPLUG_PREFIX + "+/" + std::string(ESP32_DHT) + "/#", 1)->wait();
+                client.subscribe(DEVICE_LOG_TOPIC, 1)->wait();
                 client.publish(STATE_TOPIC, host_state(true, state_timestamp_ms), 1, true)->wait();
                 std::cout << "Subscribed to Sparkplug data and published Host STATE"
                           << std::endl;
